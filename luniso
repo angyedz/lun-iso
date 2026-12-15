@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Build a pinned Lunara profile without adding an installer or touching disks."""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess as sp
+import sys
+import tempfile
+
+
+PRESETS = {
+    "base": ("dist", "lunara-amd64.iso", ()),
+    "installer-admission": ("dist/installer-admission",
+                            "lunara-installer-admission-amd64.iso", ("payload-manifest.json",)),
+}
+PKG = re.compile(r"[a-z0-9][a-z0-9+.\-]{1,127}")
+SHA = re.compile(r"[a-f0-9]{64}")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def object_once(pairs):
+    out = {}
+    for key, value in pairs:
+        require(key not in out, f"repeated JSON key: {key}")
+        out[key] = value
+    return out
+
+
+def regular(path):
+    require(stat.S_ISREG(path.lstat().st_mode), f"not a regular file: {path}")
+    return path
+
+
+def read_json(path):
+    with regular(path).open("rb") as f:
+        data = f.read(65537)
+    require(len(data) <= 65536, f"JSON too large: {path}")
+    return json.loads(data, object_pairs_hook=object_once)
+
+
+def read_profile(path):
+    p = read_json(path)
+    require(isinstance(p, dict) and set(p) == {
+        "schema", "name", "preset", "source_commit", "extra_packages"
+    } and type(p["schema"]) is int and p["schema"] == 1, "invalid profile schema")
+    require(isinstance(p["name"], str) and re.fullmatch(r"[a-z][a-z0-9-]{0,47}", p["name"]),
+            "invalid profile name")
+    require(isinstance(p["preset"], str) and p["preset"] in PRESETS, "unsupported profile preset")
+    require(isinstance(p["source_commit"], str) and
+            re.fullmatch(r"[a-f0-9]{40}", p["source_commit"]), "pin a full Git commit SHA")
+    items = p["extra_packages"]
+    require(isinstance(items, list) and len(items) <= 128 and
+            all(isinstance(item, str) and PKG.fullmatch(item) for item in items)
+            and len(set(items)) == len(items), "extra packages must be unique exact Debian names")
+    return p
+
+
+def git(repo, *args):
+    return sp.check_output(["git", "-C", str(repo), *args], text=True)
+
+
+def plan(profile, source):
+    commit = profile["source_commit"]
+    require(git(source, "rev-parse", "--verify", commit + "^{commit}").strip() == commit,
+            "source pin does not resolve to the requested commit")
+    inputs = []
+    for path in ["config/packages.list"] + (["config/desktop-packages.list"]
+                                            if profile["preset"] == "installer-admission" else []):
+        inputs.extend(git(source, "show", f"{commit}:{path}").splitlines())
+    require(all(PKG.fullmatch(pkg) for pkg in inputs),
+            "unsupported package entries in backend")
+    require(not set(inputs) & set(profile["extra_packages"]), "extra package already in profile")
+    files = PRESETS[profile["preset"]]
+    return {"profile": profile,
+            "source_date_epoch": int(git(source, "show", "-s", "--format=%ct", commit).strip()),
+            "requested_packages": sorted(set(inputs + profile["extra_packages"])),
+            "outputs": [files[1], "SHA256SUMS", "packages.tsv", *files[2]],
+            "tested_boot": False, "byte_reproducibility_verified": False}
+
+
+def describe(path):
+    h = hashlib.sha256()
+    with regular(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return {"size_bytes": path.stat().st_size, "sha256": h.hexdigest()}
+
+
+def verify(directory):
+    manifest = read_json(directory / "luniso-manifest.json")
+    require(isinstance(manifest, dict) and manifest.get("schema") == 1
+            and isinstance(manifest.get("preset"), str) and manifest["preset"] in PRESETS,
+            "invalid build manifest")
+    _, image, extras = PRESETS[manifest["preset"]]
+    names = {image, "SHA256SUMS", "packages.tsv", *extras}
+    require(isinstance(manifest.get("artifacts"), dict) and set(manifest["artifacts"]) == names,
+            "unexpected build artifact set")
+    for name in sorted(names):
+        actual = describe(directory / name)
+        require(actual["size_bytes"] and actual == manifest["artifacts"][name],
+                f"artifact doesn't match: {name}")
+    expected_hash = manifest["artifacts"][image]["sha256"]
+    require(regular(directory / "SHA256SUMS").read_text() == f"{expected_hash}  {image}\n",
+            "ISO checksums disagree")
+    return manifest
+
+
+@contextlib.contextmanager
+def worktree():
+    root = Path(tempfile.mkdtemp(prefix="luniso-", dir="/tmp")).resolve()
+    try:
+        yield root
+        # The backend may use mounts; never recurse into one on cleanup. The
+        # workdir name contains no escaped characters in Linux mountinfo.
+        with open("/proc/self/mountinfo", encoding="utf-8") as mounts:
+            for line in mounts:
+                target = line.split()[4]
+                require(target != str(root) and not target.startswith(str(root) + "/"),
+                        "refusing to clean build directory with a remaining mount")
+        shutil.rmtree(root)
+    except BaseException:
+        print(f"luniso: work directory retained: {root}", file=sys.stderr)
+        raise
+
+
+def build(profile, source, output):
+    spec = plan(profile, source)
+    require(not output.exists() and not output.is_symlink(), "output directory already exists")
+    with worktree() as root:
+        # Extract only the pinned Git object into a private directory. Neither
+        # uncommitted inputs nor build/dist from the source checkout participate.
+        with sp.Popen(["git", "-C", str(source), "archive", profile["source_commit"]],
+                      stdout=sp.PIPE) as archive:
+            try:
+                sp.run(["tar", "-xf", "-", "-C", str(root)], stdin=archive.stdout, check=True)
+            finally:
+                archive.stdout.close()
+            require(archive.wait() == 0, "could not export the pinned source")
+        with regular(root / "config/packages.list").open("a", encoding="ascii") as f:
+            if profile["extra_packages"]:
+                f.write("\n".join(profile["extra_packages"]) + "\n")
+        env = dict(os.environ, SOURCE_DATE_EPOCH=str(spec["source_date_epoch"]), LC_ALL="C", TZ="UTC")
+        sp.run(["bash", "scripts/build-iso.sh", profile["preset"]], cwd=root, env=env, check=True)
+        dist, _, _ = PRESETS[profile["preset"]]
+        artifacts = root / dist
+        installed = {}
+        for row in regular(artifacts / "packages.tsv").read_text().splitlines():
+            fields = row.split("\t")
+            require(len(fields) == 2 and fields[0] and fields[1] and fields[0] not in installed,
+                    "invalid installed package manifest")
+            installed[fields[0]] = fields[1]
+        installed_names = {name.split(":")[0] for name in installed}
+        require(set(spec["requested_packages"]) <= installed_names,
+                "backend did not install all requested packages")
+        manifest = {"schema": 1, "preset": profile["preset"], "intent": spec,
+                    "package_source": "live Ubuntu archive; no snapshot lock",
+                    "artifacts": {name: describe(artifacts / name) for name in spec["outputs"]}}
+        # Never overwrite output, including a directory created while building.
+        output.mkdir()
+        try:
+            for name in spec["outputs"]:
+                with regular(artifacts / name).open("rb") as src, (output / name).open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+            (output / "luniso-manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
+            verify(output)
+        except Exception:
+            # Keep partial files for diagnosis, visibly marked as incomplete.
+            (output / "INCOMPLETE").touch()
+            raise
+
+
+def cli():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="action", required=True)
+    for action in ("plan", "build"):
+        cmd = sub.add_parser(action)
+        cmd.add_argument("profile", type=Path)
+        cmd.add_argument("--source", type=Path, required=True, help="trusted local Lunara Linux Git checkout")
+        if action == "build":
+            cmd.add_argument("--out", type=Path, required=True, help="new directory in a trusted output parent")
+    sub.add_parser("verify").add_argument("out", type=Path)
+    args = p.parse_args()
+    if args.action == "verify":
+        require(not (args.out / "INCOMPLETE").exists(), "incomplete build")
+        verify(args.out)
+        print("Verified artifact hashes; boot and publisher identity not verified.")
+    else:
+        profile = read_profile(args.profile)
+        if args.action == "plan":
+            print(json.dumps(plan(profile, args.source), sort_keys=True, indent=2))
+        else:
+            build(profile, args.source, args.out)
+            print(f"Built {args.out}; boot not tested by luniso.")
+
+
+if __name__ == "__main__":
+    try:
+        cli()
+    except (OSError, ValueError, sp.CalledProcessError) as err:
+        print(f"luniso: {err}", file=sys.stderr)
+        sys.exit(1)

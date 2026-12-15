@@ -1,0 +1,78 @@
+name: LunISO profile smoke
+on:
+  push:
+    branches: ['features/profile-builder']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v
+  live:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [base, installer-fixture]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read exact Lunara input
+        id: source
+        run: |
+          python3 - '${{ matrix.profile }}' <<'PY' >> "$GITHUB_OUTPUT"
+          import json, pathlib, re, sys
+          sha = json.loads(pathlib.Path("profiles", sys.argv[1] + ".json").read_bytes())["source_commit"]
+          assert re.fullmatch(r"[a-f0-9]{40}", sha)
+          print("sha=" + sha)
+          PY
+      - uses: actions/checkout@v4
+        with:
+          repository: angyedz/Lunara-Linux
+          ref: ${{ steps.source.outputs.sha }}
+          path: .inputs/Lunara-Linux
+          persist-credentials: false
+      - name: Install build and VM tools
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y --no-install-recommends mmdebstrap ubuntu-keyring squashfs-tools xorriso grub-common grub-pc-bin grub-efi-amd64-bin mtools qemu-system-x86 qemu-utils ovmf python3
+      - name: Plan, build and verify the same profile
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          source="$PWD/.inputs/Lunara-Linux"
+          ./luniso plan "profiles/$PROFILE.json" --source "$source" | tee plan.json
+          sudo env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$source" \
+            ./luniso build "profiles/$PROFILE.json" --source "$source" --out "$PWD/out"
+          sudo chown -R "$(id -u):$(id -g)" "$PWD/out"
+          ./luniso verify out
+      - name: Confirm the base image boots in BIOS and UEFI
+        if: matrix.profile == 'base'
+        run: |
+          python3 -u .inputs/Lunara-Linux/tests/boot.py out/lunara-amd64.iso bios
+          python3 -u .inputs/Lunara-Linux/tests/boot.py out/lunara-amd64.iso uefi
+      - name: Verify the offline payload without allowing writes
+        if: matrix.profile == 'installer-fixture'
+        run: |
+          python3 -u .inputs/Lunara-Linux/tests/installer-preflight-vm.py out/lunara-installer-admission-amd64.iso diagnostics \
+            --admission-manifest out/payload-manifest.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: luniso-${{ matrix.profile }}-checks
+          path: |
+            plan.json
+            out/luniso-manifest.json
+            out/packages.tsv
+            out/boot-*.log
+            diagnostics/
+          if-no-files-found: warn
