@@ -75,3 +75,42 @@ would be a separate verification step.
 ```sh
 python3 -m unittest discover -s tests -v
 ```
+
+## Optional LunaraBoot UEFI development fixture
+
+`scripts/stage-efi-iso.py` creates a **different** ISO; it does not change or
+replay an existing ISO's El Torito/BIOS/USB-hybrid layout. The regular LunISO
+build and Lunara ISO remain unchanged. Use a trusted already-built Desktop
+`casper/` directory (`vmlinuz`, `initrd`, `filesystem.squashfs`) from a
+revision that implements the `lunara.install=graphical` and `tty` routes.
+Use the x86-64 native LunaraBoot EFI from a trusted source checkout.
+
+```sh
+python3 scripts/stage-efi-iso.py --payload /path/to/casper \
+  --lunara-boot ../LunaraBoot/build/LunaraBoot.efi --out ./lunara-efi-dev.iso
+```
+
+The El Torito FAT image supplies the standard `/EFI/BOOT/BOOTX64.EFI` path
+and two distinct GRUB EFI launchers. Each embeds an exact marker tied to the
+three copied payload hashes and the published boot-argument contract.
+GRUB won't guess the first disk or source an external GRUB config. Casper
+also receives a unique `live-media-path` for that same build. This identifies
+the intended media under the fixture conditions; it is **not** a signature,
+and copied/modified media are not authenticated. No device input, host
+filesystem mounts, EFI variable changes, physical install, or Secure Boot
+claim. The tools needed are `grub-mkstandalone` with x86-64 EFI modules,
+`mtools` and `xorriso`.
+
+For an optional local integration check, install OVMF and QEMU and run:
+
+```sh
+python3 tests/boot-efi-iso.py --lunara-boot ../LunaraBoot/build/LunaraBoot.efi
+```
+
+The integration fixture mounts nothing on the host. It boots read-only
+optical media under OVMF with scratch firmware variables, no network,
+and no writable guest data disk. It exercises both menu choices and
+rejects an optical image missing the marker. `--probe` tests the real native
+EFI-to-GRUB-to-optical lookup only; it deliberately does not start Linux.
+Real Casper, Calamares, standalone TTY, physical UEFI/USB, and deployment in
+the ordinary ISO require their own end-to-end checks.

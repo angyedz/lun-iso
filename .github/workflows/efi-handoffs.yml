@@ -1,0 +1,31 @@
+name: Same-image LunaraBoot handoffs
+on:
+  push:
+    branches: ['features/profile-builder']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  optical-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v
+      - uses: actions/checkout@v4
+        with:
+          repository: angyedz/Lunara-Boot
+          ref: 51e46829c8a8045b377ad28ee626de7efc743ac0
+          path: .inputs/Lunara-Boot
+          persist-credentials: false
+      - name: Install tools for the ephemeral firmware test
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y --no-install-recommends build-essential binutils gnu-efi grub-common grub-efi-amd64-bin mtools xorriso ovmf qemu-system-x86 python3
+      - name: Build the native boot menu
+        run: make -C .inputs/Lunara-Boot check
+      - name: Prove explicit entry selection and wrong-media refusal
+        run: python3 -u tests/boot-efi-iso.py --lunara-boot .inputs/Lunara-Boot/build/LunaraBoot.efi
