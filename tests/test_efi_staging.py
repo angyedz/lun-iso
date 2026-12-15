@@ -17,7 +17,7 @@ class StageTests(unittest.TestCase):
             self.assertIn("if search --no-floppy --file --set=lunara_media /.lunara/" + "f" * 64, config)
             self.assertIn("linux ($lunara_media)/casper-" + "f" * 64 + "/vmlinuz ", config)
             self.assertIn("live-media-path=/casper-" + "f" * 64, config)
-            self.assertIn("initrd ($lunara_media)/casper-" + "f" * 64 + "/initrd && boot", config)
+            self.assertIn("initrd ($lunara_media)/casper-" + "f" * 64 + "/initrd; then", config)
             self.assertIn("lunara.install=" + name, config)
             self.assertNotIn("chainloader", config)
             probe = efi.launcher_config(mode, "f" * 64, True)

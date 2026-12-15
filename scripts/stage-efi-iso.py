@@ -67,9 +67,10 @@ def launcher_config(mode, marker, probe=False):
     require(mode in ARGS and len(marker) == 64 and
             all(c in "0123456789abcdef" for c in marker), "invalid launcher inputs")
     branch = ("    echo LUNISO_EFI_PROBE_" + mode + "\n    exit\n") if probe else (
-        f"    linux ($lunara_media)/casper-{marker}/vmlinuz "
-        f"live-media-path=/casper-{marker} {ARGS[mode]} &&\n"
-        f"    initrd ($lunara_media)/casper-{marker}/initrd && boot\n"
+        f"    if linux ($lunara_media)/casper-{marker}/vmlinuz "
+        f"live-media-path=/casper-{marker} {ARGS[mode]}; then\n"
+        f"        if initrd ($lunara_media)/casper-{marker}/initrd; then\n"
+        "            boot\n        fi\n    fi\n"
         "    echo LUNISO_EFI_START_FAILED\n    exit\n"
     )
     return ("serial --unit=0 --speed=115200\nterminal_output console serial\n"
@@ -101,6 +102,7 @@ def stage(payload, application, output, grub_dir, probe=False):
         for mode in ARGS:
             config = root / f"{mode}.cfg"
             config.write_text(launcher_config(mode, marker, probe))
+            subprocess.run(["grub-script-check", str(config)], check=True)
             args = ["grub-mkstandalone", "-O", "x86_64-efi",
                     "--modules=search search_fs_file iso9660 fat serial terminal linux boot",
                     "--locales=", "--fonts=", "-o", str(root / f"{mode}.EFI")]
